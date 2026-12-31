@@ -39,6 +39,23 @@ object LiveVoices {
         LiveVoice("harema", "Harema", "Japanese · Feminine · Natural"),
         LiveVoice("shida", "Shida", "Japanese · Masculine · Natural"),
         LiveVoice("noeul", "Noeul", "Korean · Feminine · Natural"),
+        LiveVoice("yomna", "Yomna", "Arabic · Feminine · Natural"),
+        LiveVoice("nader", "Nader", "Arabic · Masculine · Natural"),
+        LiveVoice("pearl", "Pearl", "English · Feminine · Natural"),
+        LiveVoice("halo", "Halo", "English · Feminine · Natural"),
+        LiveVoice("aabha", "Aabha", "English · Feminine · Natural"),
+        LiveVoice("calandria", "Calandria", "Spanish · Feminine · Natural"),
+        LiveVoice("compas", "Compás", "Spanish · Masculine · Natural"),
+        LiveVoice("hornero", "Hornero", "Spanish · Masculine · Natural"),
+        LiveVoice("luciernaga", "Luciérnaga", "Spanish · Feminine · Natural"),
+        LiveVoice("destello", "Destello", "Spanish · Masculine · Natural"),
+        LiveVoice("senda", "Senda", "Spanish · Feminine · Natural"),
+        LiveVoice("lino", "Lino", "Spanish · Masculine · Natural"),
+        LiveVoice("sandeul", "Sandeul", "Korean · Masculine · Natural"),
+        LiveVoice("bailin", "Bailin", "Mandarin Chinese · Feminine · Natural"),
+        LiveVoice("tanyang", "Tanyang", "Mandarin Chinese · Masculine · Natural"),
+        LiveVoice("yaz", "Yaz", "Turkish · Feminine · Natural"),
+        LiveVoice("orkun", "Orkun", "Turkish · Masculine · Natural"),
     )
 
     fun isCustom(id: String): Boolean = id.startsWith(CUSTOM_PREFIX)

@@ -20,7 +20,7 @@ object ServiceLocator {
 
     lateinit var repo: ConversationRepository
     private lateinit var okHttp: OkHttpClient
-    fun newClient(): RealtimeClient = OpenAiRealtimeClient(okHttp)
+    fun newClient(timing: com.m15.gptlive.prefs.ReplyTiming): RealtimeClient = OpenAiRealtimeClient(okHttp, timing = timing)
     lateinit var routes: AudioRoutes
     val session by lazy { TranslationSession() }
     lateinit var audio: DefaultAudioCapture

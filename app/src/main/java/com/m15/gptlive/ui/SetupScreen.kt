@@ -24,10 +24,21 @@ fun SetupScreen(options: TranslationOptions, routes: RouteState, hasKey: Boolean
     Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Голосовой перевод", style = MaterialTheme.typography.headlineMedium)
-        Text(options.direction, style = MaterialTheme.typography.titleLarge)
-        Text("Переводится только немецкая речь.")
+        Text("Направление перевода", style = MaterialTheme.typography.titleMedium)
+        Direction.entries.forEach { pair ->
+            val selected = options.pair == pair
+            FilterChip(selected = selected, onClick = { onOptions(options.copy(pair = pair)) },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text(pair.label, style = MaterialTheme.typography.titleMedium) },
+                leadingIcon = { RadioButton(selected = selected, onClick = null) })
+        }
         Choice("Модель", options.model, TranslationOptions.MODELS) {
             onOptions(options.copy(model = TranslationOptions.MODELS[it]))
+        }
+        if (options.model == TranslationOptions.LIVE_12) {
+            Choice("Когда начинать перевод", options.timing.label, ReplyTiming.entries.map { it.label }) {
+                onOptions(options.copy(timing = ReplyTiming.entries[it]))
+            }
         }
         DeviceChoice("Микрофон", routes.input, routes.inputs) { onRoute(true, it) }
         if (Build.VERSION.SDK_INT >= 29 && routes.selectedInput?.device?.type == AudioDeviceInfo.TYPE_BUILTIN_MIC) {
@@ -36,6 +47,16 @@ fun SetupScreen(options: TranslationOptions, routes: RouteState, hasKey: Boolean
             }
         }
         DeviceChoice("Вывод перевода", routes.output, routes.outputs) { onRoute(false, it) }
+        Row(Modifier.fillMaxWidth().toggleable(value = options.muteDuringPlayback, role = Role.Switch,
+            onValueChange = { onOptions(options.copy(muteDuringPlayback = it)) }),
+            verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                Text("Защита от эха для диалога", style = MaterialTheme.typography.titleMedium)
+                Text("Во время озвучки микрофон не передаёт речь. Говорите по очереди. Для лекций отключите.",
+                    style = MaterialTheme.typography.bodyMedium)
+            }
+            Switch(checked = options.muteDuringPlayback, onCheckedChange = null)
+        }
         Row(Modifier.fillMaxWidth().toggleable(value = options.lectureMode, role = Role.Switch,
             onValueChange = { onOptions(options.copy(lectureMode = it)) }),
             verticalAlignment = Alignment.CenterVertically) {

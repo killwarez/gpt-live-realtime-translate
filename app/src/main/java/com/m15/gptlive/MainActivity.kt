@@ -38,9 +38,9 @@ class MainActivity : ComponentActivity() {
         if (needed.isEmpty()) startTranslation() else permissions.launch(needed.toTypedArray())
     }
 
-    private fun startTranslation() {
+    private fun startTranslation(action: String? = null) {
         try {
-            ContextCompat.startForegroundService(this, Intent(this, TranslationService::class.java))
+            ContextCompat.startForegroundService(this, Intent(this, TranslationService::class.java).setAction(action))
         } catch (e: RuntimeException) {
             session.reportError(e.localizedMessage ?: "Не удалось начать перевод")
         }
@@ -67,7 +67,7 @@ class MainActivity : ComponentActivity() {
                         val tts by session.ttsLevel.collectAsStateWithLifecycle()
                         val mic by session.micLevel.collectAsStateWithLifecycle()
                         VoiceAgentScreen(ui, session::stopSession, session::toggleVisualizer, visualizer, maxOf(tts, mic),
-                            options, routes)
+                            options, routes) { startTranslation(TranslationService.REVERSE) }
                     } else when (screen) {
                         "key" -> ApiKeyScreen(ServiceLocator.apiKeyProvider, ::back)
                         "settings" -> SettingsScreen(instructions, LiveVoices.labelFor(voice), store,

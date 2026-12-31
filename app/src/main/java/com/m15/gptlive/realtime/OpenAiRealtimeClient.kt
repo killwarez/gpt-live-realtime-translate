@@ -1,5 +1,7 @@
 package com.m15.gptlive.realtime
 
+import com.m15.gptlive.prefs.ReplyTiming
+import com.m15.gptlive.prefs.TranslationOptions
 import java.util.Base64
 import android.util.Log
 import com.m15.gptlive.tools.LiveTool
@@ -101,6 +103,7 @@ interface RealtimeClient {
  */
 class OpenAiRealtimeClient(
     private val okHttp: OkHttpClient,
+    private val timing: ReplyTiming = ReplyTiming.MEDIUM,
     private val defaultVoice: String = "marin",
     private val defaultDelegationModel: String = "gpt-6-luna",
 ) : RealtimeClient {
@@ -301,6 +304,7 @@ class OpenAiRealtimeClient(
             put("type", "session.start")
             put("session", JSONObject().apply {
                 put("model", model)
+                if (model == TranslationOptions.LIVE_12) put("speech_eagerness", timing.api)
                 put("instructions", liveInstructions)
                 put("store", sessionStore)
                 put("audio", JSONObject().apply {

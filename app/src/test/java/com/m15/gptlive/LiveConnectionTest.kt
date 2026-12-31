@@ -1,6 +1,7 @@
 package com.m15.gptlive
 
 import com.m15.gptlive.prefs.TranslationOptions
+import com.m15.gptlive.prefs.ReplyTiming
 import com.m15.gptlive.realtime.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -38,7 +39,7 @@ class LiveConnectionTest {
                     override fun onOpen(webSocket: WebSocket, response: Response) { socket.complete(webSocket) }
                     override fun onMessage(webSocket: WebSocket, text: String) { outgoing.trySend(JSONObject(text)) }
                 }))
-                val client = OpenAiRealtimeClient(http)
+                val client = OpenAiRealtimeClient(http, timing = ReplyTiming.HIGH)
                 val events = Channel<RealtimeEvent>(Channel.UNLIMITED)
                 val prompt = TranslationOptions(model = model).instructions("")
                 val job = launch { client.connect("test-only", model, prompt).collect { events.send(it) } }
@@ -48,6 +49,8 @@ class LiveConnectionTest {
                     assertEquals("session.start", start.getString("type"))
                     val config = start.getJSONObject("session")
                     assertEquals(model, config.getString("model"))
+                    if (model == TranslationOptions.LIVE_12) assertEquals("high", config.getString("speech_eagerness"))
+                    else assertFalse(config.has("speech_eagerness"))
                     assertEquals(prompt, config.getString("instructions"))
                     assertEquals(24000, config.getJSONObject("audio").getJSONObject("format").getInt("rate"))
                     assertEquals("client", config.getJSONObject("delegation").getString("type"))
@@ -78,7 +81,7 @@ class LiveConnectionTest {
     @Test fun rejectedKeyProducesFatalHttpError() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(401))
         server.start()
-        val client = OpenAiRealtimeClient(http)
+        val client = OpenAiRealtimeClient(http, timing = ReplyTiming.HIGH)
         val result = CompletableDeferred<RealtimeEvent.Error>()
         val job = launch {
             client.connect("invalid", "gpt-live-1", "Translate").collect {

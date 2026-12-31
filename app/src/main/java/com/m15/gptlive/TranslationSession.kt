@@ -25,7 +25,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -49,6 +48,8 @@ data class AgentUiState(
     val contextRatio: Double = -1.0,
     val estimatedLagSeconds: Int? = null,
     val measuringQueueOnly: Boolean = false,
+    val outputBlocked: Boolean = false,
+    val micPaused: Boolean = false,
     val resyncCount: Int = 0,
 )
 
@@ -137,7 +138,12 @@ class TranslationSession {
     private var sessionJob: Job? = null
     private var streamJob: Job? = null
     private var micStarted = false
-    private val ttsSpeaking = AtomicBoolean(false)
+    private lateinit var languageGuard: OutputLanguageGuard
+    private var lastReminder = -1L
+    private fun setSpeaking(speaking: Boolean) {
+        val paused = speaking && _options.value.muteDuringPlayback
+        if (_ui.value.micPaused != paused) _ui.update { it.copy(micPaused = paused) }
+    }
 
     // Playback: a dedicated audio-priority thread owns the AudioTrack (see playbackLoop).
     @Volatile private var audioTrack: AudioTrack? = null   // exposed only for routing changes
@@ -170,7 +176,10 @@ class TranslationSession {
                 ServiceLocator.routes.begin { fail("Выбранное аудиоустройство отключено") }
                 requestAudioFocus()
                 while (isActive) {
-                    val connection = ServiceLocator.newClient()
+                    val connection = ServiceLocator.newClient(options.timing)
+                    languageGuard = OutputLanguageGuard(options.pair)
+                    lastReminder = -1L
+                    _ui.update { it.copy(outputBlocked = false) }
                     client = connection
                     startupTimeout = scope.launch {
                         delay(25_000)
@@ -212,6 +221,8 @@ class TranslationSession {
         captureOriginMs = SystemClock.elapsedRealtime()
         startLagMonitor(connection)
         ServiceLocator.audio.start({ pcm ->
+            // Keep the Live audio clock advancing while suppressing loudspeaker feedback.
+            if (_ui.value.micPaused) pcm.fill(0)
             connection.sendPcm(pcm)
             updateMicLevel(pcm)
         }, { message -> scope.launch { if (connection === client) fail(message) } })
@@ -288,11 +299,12 @@ class TranslationSession {
 
         _ttsLevel.value = 0f
         _micLevel.value = 0f
-        ttsSpeaking.set(false)
+        setSpeaking(false)
         clearTranscriptBuffers()
 
         stopAudioPlayback()
         releaseAudioTrack()
+        setSpeaking(false)
 
         runCatching { client?.close() }
         client = null
@@ -343,6 +355,20 @@ class TranslationSession {
             }
 
             is RealtimeEvent.AssistantTranscriptDelta -> {
+                val wasBlocked = languageGuard.blocked
+                languageGuard.observe(event.text)
+                if (wasBlocked != languageGuard.blocked) {
+                    _ui.update { it.copy(outputBlocked = languageGuard.blocked) }
+                    if (languageGuard.blocked) {
+                        stopAudioPlayback()
+                        val now = SystemClock.elapsedRealtime()
+                        if (lastReminder < 0 || now - lastReminder > 10_000) {
+                            client?.updateInstructions(_options.value.pair.rule)
+                            lastReminder = now
+                        }
+                    }
+                }
+                if (languageGuard.blocked) return
                 lagTracker?.let {
                     // With no caption timestamps, use the current end of the received audio stream.
                     val fallback = maxOf(1L, receivedBytes / (LIVE_RATE * 2 / 1000))
@@ -366,8 +392,11 @@ class TranslationSession {
 
             is RealtimeEvent.AudioDelta -> {
                 _ui.update { it.copy(isThinking = false) }
-                ttsSpeaking.set(true)
-                enqueueAudio(event.pcm)
+                if (languageGuard.blocked) {
+                    // Preserve the wire timeline used by the lag estimator.
+                    receivedBytes += event.pcm.size
+                    heardMs = receivedBytes / (LIVE_RATE * 2 / 1000)
+                } else enqueueAudio(event.pcm)
             }
 
             is RealtimeEvent.DelegationCreated -> {
@@ -501,7 +530,7 @@ class TranslationSession {
             fadeInPending = true
             held = null
             pending.clear(); pendingBytes = 0
-            ttsSpeaking.set(false)
+            setSpeaking(false)
             _ttsLevel.value = 0f
             Log.d(TAG, "playback paused ($reason)")
         }
@@ -620,6 +649,7 @@ class TranslationSession {
                 }
                 continue
             }
+            setSpeaking(true)
             consumedWireMs = packet.endBytes / (LIVE_RATE * 2 / 1000)
             val skipBytes = (skipTo - (packet.endBytes - packet.pcm.size)).coerceIn(0L, packet.pcm.size.toLong()).toInt()
             val bytes = if (skipBytes > 0) packet.pcm.copyOfRange(skipBytes, packet.pcm.size) else packet.pcm
@@ -708,7 +738,7 @@ class TranslationSession {
     private fun stopAudioPlayback() {
         playbackQueue.clear()
         flushRequested = true
-        ttsSpeaking.set(false)
+        setSpeaking(false)
         _ttsLevel.value = 0f
     }
 

@@ -29,6 +29,7 @@ fun VoiceAgentScreen(
     ttsLevel: Float,
     options: com.m15.gptlive.prefs.TranslationOptions,
     routes: com.m15.gptlive.audio.RouteState,
+    onReverse: () -> Unit,
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     ui.error?.let { err ->
@@ -57,6 +58,15 @@ fun VoiceAgentScreen(
                     Text(options.direction, color = Color.White,
                         style = MaterialTheme.typography.headlineSmall)
                     Text(if (ui.connected) options.model else if (ui.resyncCount > 0) "Возвращаемся к текущей речи…" else "Подключение…", color = Color.LightGray)
+                    Button(onClick = onReverse, enabled = ui.connected) {
+                        Text("Сменить на " + options.pair.reverse.label)
+                    }
+                    if (ui.outputBlocked) {
+                        Text("Неожиданный язык. Озвучка приостановлена.", color = Color(0xFFFFAE90))
+                    } else if (options.muteDuringPlayback && ui.connected) {
+                        Text(if (ui.micPaused) "Идёт озвучка · дождитесь паузы" else "Можно говорить",
+                            color = if (ui.micPaused) Color(0xFFFFCE82) else Color(0xFF82EDB6))
+                    }
                     ui.estimatedLagSeconds?.let { seconds ->
                         val status = when {
                             ui.measuringQueueOnly -> "Очередь звука без меток перевода"

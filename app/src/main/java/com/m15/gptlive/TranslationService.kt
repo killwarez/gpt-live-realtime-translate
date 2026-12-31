@@ -21,6 +21,18 @@ class TranslationService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        if (intent?.action == REVERSE) {
+            if (!session.ui.value.sessionActive) {
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            // Keep the foreground service alive while replacing the entire Live context.
+            if (session.ui.value.connected) {
+                observer?.cancel()
+                session.stopSession()
+                session.setOptions(session.options.value.reversed())
+            }
+        }
         val channel = "translation"
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(channel, "Голосовой перевод", NotificationManager.IMPORTANCE_LOW))
@@ -59,5 +71,8 @@ class TranslationService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    companion object { private const val STOP = "com.m15.gptlive.STOP_TRANSLATION" }
+    companion object {
+        const val REVERSE = "com.m15.gptlive.REVERSE_TRANSLATION"
+        private const val STOP = "com.m15.gptlive.STOP_TRANSLATION"
+    }
 }
