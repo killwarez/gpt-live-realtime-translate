@@ -54,7 +54,7 @@ fun VoiceAgentScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                    Text("${options.first.label} ↔ ${options.second.label}", color = Color.White,
+                    Text(options.direction, color = Color.White,
                         style = MaterialTheme.typography.headlineSmall)
                     Text(if (ui.connected) options.model else if (ui.resyncCount > 0) "Возвращаемся к текущей речи…" else "Подключение…", color = Color.LightGray)
                     ui.estimatedLagSeconds?.let { seconds ->

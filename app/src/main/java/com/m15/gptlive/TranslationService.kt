@@ -30,7 +30,7 @@ class TranslationService : Service() {
         val stop = PendingIntent.getService(this, 1, Intent(this, TranslationService::class.java).setAction(STOP), immutable)
         val notification = NotificationCompat.Builder(this, channel)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentTitle("Голосовой перевод")
-            .setContentText("${session.options.value.first.label} ↔ ${session.options.value.second.label}")
+            .setContentText(session.options.value.direction)
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(android.R.drawable.ic_media_pause, "Остановить", stop).build()

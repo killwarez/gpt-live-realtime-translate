@@ -13,16 +13,13 @@ class LocalPrefs(context: Context) {
 
     fun translation(): TranslationOptions {
         val defaults = TranslationOptions()
-        val first = Language.entries.find { it.name == sp.getString("first_language", null) } ?: defaults.first
-        val second = Language.entries.find { it.name == sp.getString("second_language", null) && it != first }
-            ?: if (first == defaults.second) defaults.first else defaults.second
         val model = TranslationOptions.MODELS.find { it == sp.getString("live_model", null) } ?: defaults.model
-        return TranslationOptions(first, second, model, lectureMode = sp.getBoolean("lecture_mode", false),
+        return TranslationOptions(model, lectureMode = sp.getBoolean("lecture_mode", false),
             jumpToLive = sp.getBoolean("jump_to_live", false))
     }
 
     fun saveTranslation(value: TranslationOptions) {
-        sp.edit().putString("first_language", value.first.name).putString("second_language", value.second.name)
+        sp.edit()
             .putString("live_model", value.model).putBoolean("lecture_mode", value.lectureMode)
             .putBoolean("jump_to_live", value.jumpToLive).apply()
     }

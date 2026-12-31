@@ -24,12 +24,8 @@ fun SetupScreen(options: TranslationOptions, routes: RouteState, hasKey: Boolean
     Column(Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Голосовой перевод", style = MaterialTheme.typography.headlineMedium)
-        Choice("Первый язык", options.first.label, Language.entries.map { it.label }) {
-            onOptions(options.withFirst(Language.entries[it]))
-        }
-        Choice("Второй язык", options.second.label, Language.entries.map { it.label }) {
-            onOptions(options.withSecond(Language.entries[it]))
-        }
+        Text(options.direction, style = MaterialTheme.typography.titleLarge)
+        Text("Переводится только немецкая речь.")
         Choice("Модель", options.model, TranslationOptions.MODELS) {
             onOptions(options.copy(model = TranslationOptions.MODELS[it]))
         }

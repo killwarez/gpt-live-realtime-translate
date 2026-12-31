@@ -56,11 +56,9 @@ class MainActivity : ComponentActivity() {
                 val routes by ServiceLocator.routes.state.collectAsStateWithLifecycle()
                 val instructions by session.systemMessage.collectAsStateWithLifecycle()
                 val voice by session.voice.collectAsStateWithLifecycle()
-                val delegation by session.delegationModel.collectAsStateWithLifecycle()
-                val disabled by session.disabledTools.collectAsStateWithLifecycle()
                 val store by session.storeEnabled.collectAsStateWithLifecycle()
                 var screen by rememberSaveable { mutableStateOf("setup") }
-                fun back() { screen = if (screen in listOf("instructions", "voice", "delegation")) "settings" else "setup" }
+                fun back() { screen = if (screen in listOf("instructions", "voice")) "settings" else "setup" }
                 BackHandler(enabled = screen != "setup" && !ui.sessionActive) { back() }
 
                 Surface {
@@ -72,14 +70,10 @@ class MainActivity : ComponentActivity() {
                             options, routes)
                     } else when (screen) {
                         "key" -> ApiKeyScreen(ServiceLocator.apiKeyProvider, ::back)
-                        "settings" -> SettingsScreen(instructions, LiveVoices.labelFor(voice), delegation, store,
-                            session::setStoreEnabled, ::back, { screen = "instructions" }, { screen = "voice" },
-                            { screen = "delegation" })
+                        "settings" -> SettingsScreen(instructions, LiveVoices.labelFor(voice), store,
+                            session::setStoreEnabled, ::back, { screen = "instructions" }, { screen = "voice" })
                         "instructions" -> CustomPromptScreen(instructions, { session.setSystemMessage(it); back() }, ::back)
                         "voice" -> VoicePickerScreen(voice, { session.setVoice(it); back() }, ::back)
-                        "delegation" -> DelegationScreen(delegation, ServiceLocator.tools.map {
-                            ToolSetting(it.name, it.description, it.name !in disabled)
-                        }, session::setDelegationModel, session::setToolEnabled, ::back)
                         else -> SetupScreen(options, routes, ServiceLocator.apiKeyProvider.hasKey, ui.error,
                             session::setOptions, ServiceLocator.routes::choose, ServiceLocator.routes::chooseDirection, { screen = "key" }, { screen = "settings" },
                             ::requestStart)

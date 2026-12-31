@@ -64,7 +64,7 @@ fun CustomPromptScreen(
                 ),
                 shape = RoundedCornerShape(12.dp),
                 placeholder = {
-                    Text("Enter system instructions for the assistant...", color = Color(0xFF666666))
+                    Text("Уточните стиль перевода или термины. Направление перевода фиксировано.", color = Color(0xFF666666))
                 }
             )
         }

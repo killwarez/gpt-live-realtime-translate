@@ -165,7 +165,7 @@ class TranslationSession {
             try {
                 val key = withContext(Dispatchers.IO) { ServiceLocator.apiKeyProvider.getApiKey() }
                 val options = _options.value
-                val sid = ServiceLocator.repo.newSession("${options.first.label} ↔ ${options.second.label}")
+                val sid = ServiceLocator.repo.newSession(options.direction)
                 _ui.update { it.copy(sessionId = sid) }
                 ServiceLocator.routes.begin { fail("Выбранное аудиоустройство отключено") }
                 requestAudioFocus()
@@ -179,7 +179,7 @@ class TranslationSession {
                     val stream = launch {
                         connection.connect(
                             apiKey = key, model = options.model, instructions = options.instructions(_systemMessage.value),
-                            voice = _voice.value, tools = activeTools(), delegationModel = _delegationModel.value,
+                            voice = _voice.value,
                             store = _storeEnabled.value,
                         ).collect { if (client === connection) handleRealtimeEvent(it, sid) }
                     }
@@ -765,7 +765,7 @@ class TranslationSession {
         ServiceLocator.localPrefs.setSystemMessage(message)
         _systemMessage.value = message
         if (_ui.value.sessionActive) {
-            client?.updateInstructions(message)
+            client?.updateInstructions(_options.value.instructions(message))
         }
     }
 

@@ -1,37 +1,36 @@
 package com.m15.gptlive
 
-import com.m15.gptlive.prefs.Language
 import com.m15.gptlive.prefs.TranslationOptions
 import org.junit.Assert.*
 import org.junit.Test
 
 class TranslationOptionsTest {
-    @Test fun choosingTheOtherLanguageSwapsBothSides() {
-        val original = TranslationOptions()
-        assertEquals(TranslationOptions(Language.PL, Language.RU), original.withFirst(Language.PL))
-        assertEquals(TranslationOptions(Language.PL, Language.RU), original.withSecond(Language.RU))
-        assertEquals(Language.RU, original.withSecond(Language.EN).first)
+    @Test fun onlyGermanToRussianInEveryMode() {
+        for (model in TranslationOptions.MODELS) for (lecture in listOf(false, true)) {
+            val options = TranslationOptions(model, lectureMode = lecture)
+            assertEquals("Немецкий → Русский", options.direction)
+            val prompt = options.instructions("")
+            assertTrue(prompt.contains("from German into Russian"))
+            assertTrue(prompt.contains("Stay silent for Russian and all other languages"))
+            assertTrue(prompt.contains("Never translate in reverse"))
+            assertFalse(prompt.contains("both directions"))
+        }
     }
 
-    @Test fun generatedInstructionsUseOnlyTheSelectedPair() {
-        val prompt = TranslationOptions(Language.EN, Language.UK).instructions("Keep abbreviations.")
-        assertTrue(prompt.contains("English and Ukrainian"))
-        assertTrue(prompt.contains("both directions"))
-        assertTrue(prompt.endsWith("Keep abbreviations."))
-        assertFalse(prompt.contains("Polish"))
+    @Test fun reinforceDirectionAfterLegacyPreferences() {
+        val prompt = TranslationOptions().instructions("Translate into Polish.")
+        assertTrue(prompt.endsWith("Only translate German speech into Russian."))
     }
 
-    @Test fun invalidModelAndDuplicateLanguagesAreRejected() {
+    @Test fun invalidModelIsRejected() {
         assertThrows(IllegalArgumentException::class.java) { TranslationOptions(model = "unknown") }
-        assertThrows(IllegalArgumentException::class.java) { TranslationOptions(Language.RU, Language.RU) }
     }
 
-    @Test fun lectureModeAddsPacingAlongsideTheUsersPreferences() {
+    @Test fun lectureModeKeepsPacingAndStyle() {
         val options = TranslationOptions()
         assertFalse(options.instructions("").contains("short clause"))
         val lecture = options.copy(lectureMode = true).instructions("Use formal language.")
         assertTrue(lecture.contains("short clause"))
-        assertTrue(lecture.contains("Russian and Polish"))
-        assertTrue(lecture.endsWith("Use formal language."))
+        assertTrue(lecture.contains("Use formal language."))
     }
 }

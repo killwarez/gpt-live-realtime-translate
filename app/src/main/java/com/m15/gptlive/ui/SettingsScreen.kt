@@ -24,13 +24,11 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(
     instructionsPreview: String,
     voiceLabel: String,
-    delegationSummary: String,
     storeEnabled: Boolean,
     onToggleStore: (Boolean) -> Unit,
     onBack: () -> Unit,
     onOpenInstructions: () -> Unit,
     onOpenVoice: () -> Unit,
-    onOpenDelegation: () -> Unit,
 ) {
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -38,7 +36,6 @@ fun SettingsScreen(
     val rows = listOf(
         Triple("instructions", "Instructions", instructionsPreview.ifBlank { "Дополнительные пожелания к переводу" }),
         Triple("voice", "Voice", voiceLabel),
-        Triple("delegation", "Delegation", delegationSummary),
         Triple(
             "store", "Store",
             if (storeEnabled) "On · server keeps a 30-day recording for forking and resumption"
@@ -88,7 +85,6 @@ fun SettingsScreen(
                         when (id) {
                             "instructions" -> onOpenInstructions()
                             "voice" -> onOpenVoice()
-                            "delegation" -> onOpenDelegation()
                             else -> scope.launch {
                                 snackbar.showSnackbar("$title coming soon")
                             }
