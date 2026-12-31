@@ -1,0 +1,33 @@
+name: Android release
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [app/build.gradle.kts]
+permissions:
+  contents: write
+concurrency: android-release
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-35" "build-tools;34.0.0"
+      - name: Build, verify and publish signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_PASSWORD: ${{ secrets.APK_PASSWORD }}
+          APK_KEYSTORE: ${{ runner.temp }}/release.keystore
+          PUBLISH_RELEASE: '1'
+        run: |
+          umask 077
+          trap 'rm -f "$APK_KEYSTORE"' EXIT
+          echo "${KEY_BASE64:?Missing APK_KEYSTORE_BASE64}" | base64 -d > "$APK_KEYSTORE"
+          unset KEY_BASE64
+          bash scripts/release.sh
