@@ -33,14 +33,15 @@ class RouteCatalogTest {
         }
     }
 
-    @Test fun earpieceAndLoudspeakerUseDistinctCommunicationSinks() {
+    @Test fun onlyEarpieceNeedsCommunicationModeWithPhoneMic() {
         val mic = port(2, TYPE_BUILTIN_MIC)
         val ear = port(3, TYPE_BUILTIN_EARPIECE)
         val loud = port(4, TYPE_BUILTIN_SPEAKER)
         val state = RouteState().withDevices(listOf(mic), listOf(loud), listOf(ear, loud))
         val phone = state.copy(input = mic.identity)
         assertEquals(ear.id, phone.copy(output = ear.identity).communicationTarget())
-        assertEquals(loud.id, phone.copy(output = loud.identity).communicationTarget())
+        assertNull(phone.copy(output = loud.identity).communicationTarget())
+        assertNull(state.copy(output = loud.identity).communicationTarget())
         assertNotEquals(state.outputs.first().label, state.outputs.last().label)
         assertTrue(phone.copy(output = ear.identity).describeActual(false, loud).contains("выбрано Android"))
     }

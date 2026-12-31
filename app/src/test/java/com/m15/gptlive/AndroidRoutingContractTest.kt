@@ -48,20 +48,34 @@ class AndroidRoutingContractTest {
         routes.choose(false, routes.state.value.outputs.single { it.preferredId == outputId }.key)
     }
 
-    @Test fun modernRoutesRequestExactSinkAndReleaseIt() = runBlocking {
-        for (out in listOf(earpiece, speaker)) {
-            val routes = AudioRoutes(context, manager, 35)
-            `when`(manager.setCommunicationDevice(out)).thenReturn(true)
-            `when`(manager.communicationDevice).thenReturn(out)
-            select(routes, mic.id, out.id)
+    @Test fun loudspeakerKeepsMediaVolumeWithPhoneMic() = runBlocking {
+        for (api in listOf(26, 35)) {
+            val routes = AudioRoutes(context, manager, api)
+            select(routes, mic.id, speaker.id)
             routes.begin { fail("unexpected disconnect") }
             assertSame(mic, routes.inputDevice)
-            assertSame(out, routes.outputDevice)
-            verify(manager).setCommunicationDevice(out)
-            routes.end()
+            assertSame(speaker, routes.outputDevice)
+            assertEquals(AudioAttributes.USAGE_MEDIA, playbackUsage(routes.state.value.effectiveOutputType))
+            routes.dispose()
         }
-        verify(manager, times(2)).clearCommunicationDevice()
-        verify(manager, times(2)).mode = AudioManager.MODE_NORMAL
+        verify(manager, never()).mode = anyInt()
+        verify(manager, never()).isSpeakerphoneOn = anyBoolean()
+        verify(manager, never()).setCommunicationDevice(any())
+        verify(manager, never()).clearCommunicationDevice()
+    }
+
+    @Test fun modernEarpieceRequestsExactSinkAndReleasesIt() = runBlocking {
+        val routes = AudioRoutes(context, manager, 35)
+        `when`(manager.setCommunicationDevice(earpiece)).thenReturn(true)
+        `when`(manager.communicationDevice).thenReturn(earpiece)
+        select(routes, mic.id, earpiece.id)
+        routes.begin { fail("unexpected disconnect") }
+        assertSame(mic, routes.inputDevice)
+        assertSame(earpiece, routes.outputDevice)
+        verify(manager).setCommunicationDevice(earpiece)
+        routes.end()
+        verify(manager).clearCommunicationDevice()
+        verify(manager).mode = AudioManager.MODE_NORMAL
     }
 
     @Test fun independentHeadsetMicAndSpeakerAndDeviceRemoval() = runBlocking {

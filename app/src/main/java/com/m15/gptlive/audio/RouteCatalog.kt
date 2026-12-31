@@ -151,8 +151,6 @@ internal fun RouteState.withDevices(
 internal fun RouteState.communicationTarget(): Int? {
     selectedInput?.callSinkId?.let { return it }
     val out = selectedOutput ?: return null
-    val type = out.device.type
-    if (isHeadsetCallProfile(type) || type == TYPE_BUILTIN_EARPIECE) return out.device.id
-    val localMic = selectedInput == null || selectedInput?.device?.type == TYPE_BUILTIN_MIC
-    return if (isPhoneSpeaker(type) && localMic) out.device.id else null
+    // The loudspeaker uses media volume. Entering call mode redirects the volume keys.
+    return out.device.id.takeIf { playbackUsage(out.device.type) == AudioAttributes.USAGE_VOICE_COMMUNICATION }
 }

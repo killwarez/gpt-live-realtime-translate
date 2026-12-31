@@ -102,9 +102,6 @@ class AudioRoutes(
         manager.mode = AudioManager.MODE_IN_COMMUNICATION
         if (atLeast(31) && target != null) {
             val supported = manager.availableCommunicationDevices.any { it.id == target.id }
-            // A media speaker can be reported as an output only. Its AudioTrack preference still applies.
-            if (!supported && target.type in listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
-                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE)) return
             check(supported && manager.setCommunicationDevice(target)) { "Android отклонил разговорный маршрут" }
             waitForRoute { manager.communicationDevice?.id == target.id }
         } else if (needsLegacySco) {
@@ -118,7 +115,7 @@ class AudioRoutes(
             manager.isBluetoothScoOn = true
         } else {
             previousSpeaker = manager.isSpeakerphoneOn
-            manager.isSpeakerphoneOn = target?.type != AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            manager.isSpeakerphoneOn = false
         }
         refresh()
     }
