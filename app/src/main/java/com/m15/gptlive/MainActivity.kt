@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             GptLiveTheme {
                 val ui by session.ui.collectAsStateWithLifecycle()
+                UpdateDialog()
                 val options by session.options.collectAsStateWithLifecycle()
                 val routes by ServiceLocator.routes.state.collectAsStateWithLifecycle()
                 val instructions by session.systemMessage.collectAsStateWithLifecycle()
