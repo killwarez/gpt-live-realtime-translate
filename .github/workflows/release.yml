@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: [app/build.gradle.kts]
+    paths: [app/build.gradle.kts, .github/workflows/release.yml]
 permissions:
   contents: write
 concurrency: android-release
@@ -11,14 +11,37 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
-      - run: sdkmanager "platforms;android-35" "build-tools;34.0.0"
+      - name: Check Android SDK on the hosted runner
+        run: |
+          if [[ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" || ! -x "$ANDROID_HOME/build-tools/34.0.0/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;34.0.0"
+          fi
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" version
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+      - name: Check release and signing configuration
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_READY: ${{ secrets.APK_KEYSTORE_BASE64 != '' && secrets.APK_PASSWORD != '' }}
+        run: |
+          version=$(awk '$1 == "versionName" {gsub(/"/,"",$3); print $3}' app/build.gradle.kts)
+          [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]
+          if [[ "$SIGNING_READY" != true ]]; then
+            echo "::warning::Configure APK_KEYSTORE_BASE64 and APK_PASSWORD for automatic signing."
+          fi
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "Release v$version already exists. Skipping publication."
+          else
+            [[ "$SIGNING_READY" == true ]] || exit 1
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Build, verify and publish signed APK
+        if: steps.check.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           KEY_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
