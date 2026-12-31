@@ -1,6 +1,6 @@
 package com.m15.gptlive.realtime
 
-import android.util.Base64
+import java.util.Base64
 import android.util.Log
 import com.m15.gptlive.tools.LiveTool
 import kotlinx.coroutines.flow.*
@@ -11,6 +11,7 @@ import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
 
 sealed interface RealtimeEvent {
+    data object Started : RealtimeEvent
     data class UserTranscriptDelta(
         val text: String,
         val startMs: Long = -1L,
@@ -64,6 +65,7 @@ sealed interface RealtimeEvent {
 interface RealtimeClient {
     fun connect(
         apiKey: String,
+        model: String,
         instructions: String,
         /** A built-in voice name or a custom voice id (`voice_...`). */
         voice: String = "marin",
@@ -99,7 +101,6 @@ interface RealtimeClient {
  */
 class OpenAiRealtimeClient(
     private val okHttp: OkHttpClient,
-    private val model: String = "gpt-live-1",
     private val defaultVoice: String = "marin",
     private val defaultDelegationModel: String = "gpt-6-luna",
 ) : RealtimeClient {
@@ -107,7 +108,7 @@ class OpenAiRealtimeClient(
     private val TAG = "GptLiveClient"
 
     private val _events = MutableSharedFlow<RealtimeEvent>(extraBufferCapacity = 512)
-    private var ws: WebSocket? = null
+    @Volatile private var ws: WebSocket? = null
     @Volatile private var sessionVoice: String = defaultVoice
     @Volatile private var sessionTools: List<LiveTool> = emptyList()
     @Volatile private var delegationModel: String = defaultDelegationModel
@@ -123,6 +124,7 @@ class OpenAiRealtimeClient(
 
     override fun connect(
         apiKey: String,
+        model: String,
         instructions: String,
         voice: String,
         tools: List<LiveTool>,
@@ -142,8 +144,7 @@ class OpenAiRealtimeClient(
             .build()
 
         Log.i(TAG, "Connecting → live/sessions model=$model voice=$sessionVoice tools=${tools.map { it.name }}")
-        ws = okHttp.newWebSocket(req, Listener(instructions))
-        return _events.asSharedFlow()
+        return _events.onSubscription { ws = okHttp.newWebSocket(req, Listener(model, instructions)) }
     }
 
     override fun sendPcm(pcm: ShortArray) {
@@ -238,7 +239,7 @@ class OpenAiRealtimeClient(
     }
 
     private fun sendAudioChunk(bytes: ByteArray) {
-        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        val b64 = Base64.getEncoder().encodeToString(bytes)
         // Audio appends are not acknowledged, so no event_id is needed.
         ws?.send("""{"type":"session.input_audio.append","audio":"$b64"}""")
     }
@@ -271,6 +272,10 @@ class OpenAiRealtimeClient(
 
     /** Complete `delegation` object; `session.update` requires the whole thing, not a patch. */
     private fun delegationSpec(tools: List<LiveTool>): JSONObject = JSONObject().apply {
+        if (tools.isEmpty()) {
+            put("type", "client")
+            return@apply
+        }
         put("type", "responses")
         put("responses", JSONObject().apply {
             put("model", delegationModel)
@@ -289,7 +294,7 @@ class OpenAiRealtimeClient(
         })
     }
 
-    private fun sendSessionStart(instructions: String) {
+    private fun sendSessionStart(model: String, instructions: String) {
         val tools = sessionTools
         val liveInstructions = if (tools.isEmpty()) instructions else instructions + "\n\n" + toolHint(tools)
         val payload = JSONObject().apply {
@@ -314,12 +319,12 @@ class OpenAiRealtimeClient(
         Log.i(TAG, "session.start sent model=$model voice=$sessionVoice delegation=$delegationModel tools=${tools.size} store=$sessionStore")
     }
 
-    private inner class Listener(private val instructions: String) : WebSocketListener() {
+    private inner class Listener(private val model: String, private val instructions: String) : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             Log.i(TAG, "WS opened ${response.code}")
             // Wait for session.started before marking ready / flushing mic —
             // docs require session.started before sending audio.
-            sendSessionStart(instructions)
+            if (ws === webSocket) sendSessionStart(model, instructions)
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) = handleServerEvent(webSocket, text)
@@ -373,6 +378,7 @@ class OpenAiRealtimeClient(
     }
 
     private fun handleServerEvent(socket: WebSocket, raw: String) {
+        if (socket !== ws) return
         try {
             val obj = JSONObject(raw)
             when (val type = obj.optString("type")) {
@@ -382,6 +388,7 @@ class OpenAiRealtimeClient(
                         "delegation=${session?.optJSONObject("delegation")?.toString()?.take(300)}")
                     if (!wsReady) {
                         wsReady = true
+                        _events.tryEmit(RealtimeEvent.Started)
                         val backlog = synchronized(pendingAudio) {
                             pendingAudio.toList().also { pendingAudio.clear() }
                         }
@@ -425,7 +432,7 @@ class OpenAiRealtimeClient(
                     if (b64.isBlank()) {
                         Log.w(TAG, "← output_audio.delta with no delta keys=${obj.keys().asSequence().toList()}")
                     } else {
-                        val pcm = Base64.decode(b64, Base64.DEFAULT)
+                        val pcm = Base64.getDecoder().decode(b64)
                         if (pcm.isEmpty()) {
                             Log.w(TAG, "← output_audio.delta decoded empty")
                         } else {

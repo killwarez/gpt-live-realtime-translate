@@ -6,7 +6,7 @@ import com.m15.gptlive.audio.DefaultAudioCapture
 import com.m15.gptlive.data.db.AppDatabase
 import com.m15.gptlive.data.repo.ConversationRepository
 import com.m15.gptlive.prefs.ApiKeyProvider
-import com.m15.gptlive.prefs.BuildConfigApiKeyProvider
+import com.m15.gptlive.audio.AudioRoutes
 import com.m15.gptlive.prefs.LocalPrefs
 import com.m15.gptlive.realtime.OpenAiRealtimeClient
 import com.m15.gptlive.realtime.RealtimeClient
@@ -19,7 +19,10 @@ object ServiceLocator {
     private var initialized = false
 
     lateinit var repo: ConversationRepository
-    lateinit var realtimeClient: RealtimeClient
+    private lateinit var okHttp: OkHttpClient
+    fun newClient(): RealtimeClient = OpenAiRealtimeClient(okHttp)
+    lateinit var routes: AudioRoutes
+    val session by lazy { TranslationSession() }
     lateinit var audio: DefaultAudioCapture
     lateinit var audioManager: AudioManager
     lateinit var apiKeyProvider: ApiKeyProvider
@@ -39,16 +42,13 @@ object ServiceLocator {
 
         localPrefs = LocalPrefs(appContext)
 
-        val okHttp = OkHttpClient.Builder()
+        okHttp = OkHttpClient.Builder()
             .pingInterval(java.time.Duration.ofSeconds(15))
             .build()
 
-        // Demo: key baked in at build time. Swap for a backend-backed provider in production.
-        apiKeyProvider = BuildConfigApiKeyProvider()
-
-        realtimeClient = OpenAiRealtimeClient(okHttp = okHttp)
-
-        audio = DefaultAudioCapture(appContext)
+        apiKeyProvider = ApiKeyProvider(appContext)
+        routes = AudioRoutes(appContext, audioManager)
+        audio = DefaultAudioCapture(routes)
 
         tools = listOf(BatteryTool(appContext), TimerTool(appContext))
 

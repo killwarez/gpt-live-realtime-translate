@@ -1,5 +1,3 @@
-import java.util.Properties
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -16,24 +14,10 @@ android {
         applicationId = "com.m15.gptlive"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 3
+        versionName = "0.3"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        val props = Properties().apply {
-            val f = rootProject.file("local.properties")
-            if (f.exists()) f.inputStream().use { load(it) }
-        }
-
-        // Demo only: the OpenAI key is baked into the APK from local.properties (or the
-        // OPENAI_API_KEY env var). Production builds should fetch an ephemeral token
-        // from a backend instead; see README.md and prefs/ApiKeyProvider.kt.
-        val openAiKey = (props.getProperty("OPENAI_API_KEY")?.takeIf { it.isNotBlank() }
-            ?: System.getenv("OPENAI_API_KEY")
-            ?: "").trim()
-        if (openAiKey.isEmpty()) {
-            throw GradleException("OPENAI_API_KEY missing. Copy local.properties.example to local.properties and set it.")
-        }
-        buildConfigField("String", "OPENAI_API_KEY", "\"$openAiKey\"")
     }
 
     compileOptions {
@@ -44,13 +28,23 @@ android {
         jvmToolchain(21)
     }
 
+    sourceSets["test"].java.srcDir("src/sharedTest/java")
+    sourceSets["androidTest"].java.srcDir("src/sharedTest/java")
+    testOptions.unitTests.isReturnDefaultValues = true
+
     buildFeatures {
         compose = true
-        buildConfig = true
     }
 }
 
 dependencies {
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core:1.6.1")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.mockito:mockito-core:5.12.0")
+    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("org.json:json:20240303")
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")

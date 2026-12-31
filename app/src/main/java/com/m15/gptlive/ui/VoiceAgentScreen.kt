@@ -27,6 +27,8 @@ fun VoiceAgentScreen(
     onToggleVisualizer: () -> Unit,
     showVisualizer: Boolean,
     ttsLevel: Float,
+    options: com.m15.gptlive.prefs.TranslationOptions,
+    routes: com.m15.gptlive.audio.RouteState,
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     ui.error?.let { err ->
@@ -51,14 +53,22 @@ fun VoiceAgentScreen(
                     .padding(top = 16.dp, bottom = 12.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = "GPT Live",
-                    color = Color.White,
-                    fontWeight = FontWeight.ExtraBold,
-                    fontSize = 32.sp,
-                    letterSpacing = 1.5.sp,
-                    maxLines = 1
-                )
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                    Text("${options.first.label} ↔ ${options.second.label}", color = Color.White,
+                        style = MaterialTheme.typography.headlineSmall)
+                    Text(if (ui.connected) options.model else if (ui.resyncCount > 0) "Возвращаемся к текущей речи…" else "Подключение…", color = Color.LightGray)
+                    ui.estimatedLagSeconds?.let { seconds ->
+                        val status = when {
+                            ui.measuringQueueOnly -> "Очередь звука без меток перевода"
+                            seconds >= 10 -> "Критическое отставание"
+                            else -> "Задержка перевода"
+                        }
+                        Text("$status ≈ $seconds с", color = if (seconds >= 10) Color(0xFFFFAE90) else Color.LightGray)
+                    }
+                    if (ui.resyncCount > 0) Text("Переходов с пропуском речи · ${ui.resyncCount}", color = Color.LightGray)
+                    Text("Микрофон · ${routes.actualInput ?: "ожидание"}", color = Color.White)
+                    Text("Вывод · ${routes.actualOutput ?: "ожидание звука"}", color = Color.White)
+                }
             }
         },
         floatingActionButton = {
@@ -68,7 +78,7 @@ fun VoiceAgentScreen(
                     containerColor = Color.White,
                     contentColor = Color.Black
                 ) {
-                    Icon(Icons.Default.Close, contentDescription = "End Session", modifier = Modifier.size(32.dp))
+                    Icon(Icons.Default.Close, contentDescription = "Остановить перевод", modifier = Modifier.size(32.dp))
                 }
 
                 FloatingActionButton(
@@ -158,7 +168,11 @@ fun ChatBubble(role: String, text: String, color: Color) {
                 .padding(14.dp)
                 .widthIn(max = 320.dp)
         ) {
-            Text(text = text, color = color, style = MaterialTheme.typography.bodyLarge)
+            Column {
+                Text(when (role) { "user" -> "Оригинал"; "assistant" -> "Перевод"; else -> role },
+                    color = Color.LightGray, style = MaterialTheme.typography.labelSmall)
+                Text(text = text, color = color, style = MaterialTheme.typography.bodyLarge)
+            }
         }
     }
 }

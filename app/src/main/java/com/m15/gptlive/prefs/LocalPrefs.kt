@@ -11,10 +11,24 @@ class LocalPrefs(context: Context) {
     private val sp: SharedPreferences =
         context.getSharedPreferences(FILE_NAME, Context.MODE_PRIVATE)
 
-    fun getSystemMessage(): String {
-        val stored = sp.getString(KEY_SYSTEM_MESSAGE, null)
-        return if (stored.isNullOrBlank()) DEFAULT_SYSTEM_MESSAGE else stored
+    fun translation(): TranslationOptions {
+        val defaults = TranslationOptions()
+        val first = Language.entries.find { it.name == sp.getString("first_language", null) } ?: defaults.first
+        val second = Language.entries.find { it.name == sp.getString("second_language", null) && it != first }
+            ?: if (first == defaults.second) defaults.first else defaults.second
+        val model = TranslationOptions.MODELS.find { it == sp.getString("live_model", null) } ?: defaults.model
+        return TranslationOptions(first, second, model, lectureMode = sp.getBoolean("lecture_mode", false),
+            jumpToLive = sp.getBoolean("jump_to_live", false))
     }
+
+    fun saveTranslation(value: TranslationOptions) {
+        sp.edit().putString("first_language", value.first.name).putString("second_language", value.second.name)
+            .putString("live_model", value.model).putBoolean("lecture_mode", value.lectureMode)
+            .putBoolean("jump_to_live", value.jumpToLive).apply()
+    }
+
+    fun getSystemMessage(): String = sp.getString(KEY_SYSTEM_MESSAGE, "").orEmpty()
+        .takeUnless { it == DEFAULT_SYSTEM_MESSAGE }.orEmpty()
 
     fun setSystemMessage(message: String) =
         sp.edit().putString(KEY_SYSTEM_MESSAGE, message).apply()
@@ -37,7 +51,7 @@ class LocalPrefs(context: Context) {
 
     /** Names of tools the user has switched off. Unknown names are ignored, so new tools default to on. */
     fun getDisabledTools(): Set<String> =
-        sp.getStringSet(KEY_DISABLED_TOOLS, null)?.toSet() ?: emptySet()
+        sp.getStringSet(KEY_DISABLED_TOOLS, null)?.toSet() ?: setOf("get_battery_status", "set_timer")
 
     fun setDisabledTools(names: Set<String>) =
         sp.edit().putStringSet(KEY_DISABLED_TOOLS, names).apply()

@@ -1,10 +1,24 @@
 package com.m15.gptlive
 
 import android.media.*
-import android.os.Build
+import com.m15.gptlive.audio.openPlayback
+import com.m15.gptlive.audio.CATCH_UP_SPEED
+import com.m15.gptlive.audio.catchUpSpeed
+import com.m15.gptlive.audio.InterpretationLag
+import com.m15.gptlive.audio.TARGET_LAG_MS
+import com.m15.gptlive.audio.LiveEdgeRecovery
+import com.m15.gptlive.audio.LIVE_RATE
+import com.m15.gptlive.audio.PlaybackPcm
+import com.m15.gptlive.audio.interleaveMono
+import com.m15.gptlive.audio.playbackAttributes
 import android.util.Log
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.viewModelScope
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import com.m15.gptlive.prefs.TranslationOptions
+import com.m15.gptlive.realtime.RealtimeClient
 import com.m15.gptlive.realtime.RealtimeEvent
 import org.json.JSONObject
 import kotlinx.coroutines.*
@@ -12,6 +26,7 @@ import kotlinx.coroutines.flow.*
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.sqrt
 
@@ -22,6 +37,7 @@ import kotlin.math.sqrt
 data class AgentUiState(
     val sessionId: String? = null,
     val sessionActive: Boolean = false,
+    val connected: Boolean = false,
     val liveUserPartial: String? = null,   // streaming user transcript
     val assistantLive: String? = null,     // streaming assistant transcript
     val isThinking: Boolean = false,       // waiting for first audio delta
@@ -31,17 +47,32 @@ data class AgentUiState(
     val usageSeconds: Long = -1L,
     /** 0..1 of the 128k context window used; summarization kicks in above 0.9. */
     val contextRatio: Double = -1.0,
+    val estimatedLagSeconds: Int? = null,
+    val measuringQueueOnly: Boolean = false,
+    val resyncCount: Int = 0,
 )
 
 // ---------------------------------------------------------------------------
 // ViewModel
 // ---------------------------------------------------------------------------
 
-class GptLiveViewModel : ViewModel() {
+class TranslationSession {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    @Volatile private var client: RealtimeClient? = null
+    private var startupTimeout: Job? = null
+    private val _options = MutableStateFlow(ServiceLocator.localPrefs.translation())
+    val options = _options.asStateFlow()
+    fun setOptions(value: TranslationOptions) {
+        if (_ui.value.sessionActive) return
+        ServiceLocator.localPrefs.saveTranslation(value)
+        _options.value = value
+    }
+
+    fun reportError(message: String) { _ui.update { it.copy(error = message) } }
+
 
     companion object {
         private const val TAG = "GptLiveVM"
-        private const val SAMPLE_RATE = 24_000
         /** AudioTrack capacity. Only bounds how far ahead the pump can write. */
         private const val TRACK_BUFFER_MS = 600
         /** Initial reserve queued before play() starts, and rebuilt after every real pause. */
@@ -61,16 +92,6 @@ class GptLiveViewModel : ViewModel() {
         /** Session-timeline gap used to split same-speaker bubbles (Live has no turn-done). */
         private const val TURN_GAP_MS = 1_200L
     }
-
-    // --- Gate (startup API key check) ---
-    sealed interface GateState {
-        data object Checking : GateState
-        data object Ready : GateState
-        data class Error(val message: String) : GateState
-    }
-
-    private val _gate = MutableStateFlow<GateState>(GateState.Checking)
-    val gate: StateFlow<GateState> = _gate
 
     private val _ui = MutableStateFlow(AgentUiState())
     val ui: StateFlow<AgentUiState> = _ui
@@ -114,106 +135,157 @@ class GptLiveViewModel : ViewModel() {
     // --- Internal state ---
     private val am: AudioManager = ServiceLocator.audioManager
     private var sessionJob: Job? = null
+    private var streamJob: Job? = null
     private var micStarted = false
     private val ttsSpeaking = AtomicBoolean(false)
 
     // Playback: a dedicated audio-priority thread owns the AudioTrack (see playbackLoop).
     @Volatile private var audioTrack: AudioTrack? = null   // exposed only for routing changes
-    private val playbackQueue = LinkedBlockingQueue<ByteArray>(256)
+    private data class AudioPacket(val pcm: ByteArray, val endBytes: Long)
+    private val playbackQueue = LinkedBlockingQueue<AudioPacket>(256)
+    private var receivedBytes = 0L
+    private val skipBeforeBytes = AtomicLong(0)
+    @Volatile private var heardMs = -1L
+    @Volatile private var lagMs = 0L
+    private var lagTracker: InterpretationLag? = null
+    private var lagJob: Job? = null
+    private var captureOriginMs = 0L
+    private val awaitingRecognition = AtomicLong(-1L)
+    @Volatile private var lastVoiceMs = -1L
+    @Volatile private var lastOutputVoiceMs = -1L
     private var playbackThread: Thread? = null
     @Volatile private var flushRequested = false
-    private var focusGranted = false
     private var focusRequest: AudioFocusRequest? = null
-
-    init {
-        Log.i(TAG, "GptLiveViewModel created")
-        bootstrapGate()
-    }
-
-    // -----------------------------------------------------------------------
-    // Gate (preflight API key check)
-    // -----------------------------------------------------------------------
-
-    private fun bootstrapGate() {
-        viewModelScope.launch {
-            _gate.value = GateState.Checking
-            runCatching { ServiceLocator.apiKeyProvider.getApiKey() }
-                .onSuccess { _gate.value = GateState.Ready }
-                .onFailure { _gate.value = GateState.Error(it.message ?: "No API key available") }
-        }
-    }
-
-    fun retryGate() = viewModelScope.launch { bootstrapGate() }
-
-    // -----------------------------------------------------------------------
-    // Session lifecycle
-    // -----------------------------------------------------------------------
 
     fun startSession() {
         if (_ui.value.sessionActive) return
-
-        _showVisualizer.value = true
-
-        enterSpeakerphoneMode()
-
-        sessionJob = viewModelScope.launch {
-            val sid = ServiceLocator.repo.newSession("Voice Chat")
-            _ui.update { it.copy(sessionId = sid, sessionActive = true, error = null) }
-
-            val apiKey = try {
-                ServiceLocator.apiKeyProvider.getApiKey()
-            } catch (t: Throwable) {
-                _ui.update { it.copy(error = "Failed to get API key: ${t.message}", sessionActive = false) }
-                return@launch
+        _ui.value = AgentUiState(sessionActive = true)
+        _showVisualizer.value = false
+        sessionJob = scope.launch {
+            try {
+                val key = withContext(Dispatchers.IO) { ServiceLocator.apiKeyProvider.getApiKey() }
+                val options = _options.value
+                val sid = ServiceLocator.repo.newSession("${options.first.label} ↔ ${options.second.label}")
+                _ui.update { it.copy(sessionId = sid) }
+                ServiceLocator.routes.begin { fail("Выбранное аудиоустройство отключено") }
+                requestAudioFocus()
+                while (isActive) {
+                    val connection = ServiceLocator.newClient()
+                    client = connection
+                    startupTimeout = scope.launch {
+                        delay(25_000)
+                        if (client === connection) fail("Сервер не подтвердил подключение за 25 секунд")
+                    }
+                    val stream = launch {
+                        connection.connect(
+                            apiKey = key, model = options.model, instructions = options.instructions(_systemMessage.value),
+                            voice = _voice.value, tools = activeTools(), delegationModel = _delegationModel.value,
+                            store = _storeEnabled.value,
+                        ).collect { if (client === connection) handleRealtimeEvent(it, sid) }
+                    }
+                    streamJob = stream
+                    stream.join()
+                    if (!isActive) break
+                    if (!stream.isCancelled) { fail("Поток перевода завершён"); break }
+                    // Only the lag monitor cancels this child without ending the meeting.
+                    closeStream()
+                    _ui.update { it.copy(connected = false, estimatedLagSeconds = null, resyncCount = it.resyncCount + 1) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                fail(e.localizedMessage ?: "Не удалось начать перевод")
             }
-
-            // Connect to GPT-Live and collect events
-            ServiceLocator.realtimeClient
-                .connect(
-                    apiKey = apiKey,
-                    instructions = _systemMessage.value,
-                    voice = _voice.value,
-                    tools = activeTools(),
-                    delegationModel = _delegationModel.value,
-                    store = _storeEnabled.value,
-                )
-                .collect { event ->
-                    handleRealtimeEvent(event, sid)
-                }
         }
+    }
 
-        // Start mic after collector is live
-        if (!micStarted) {
-            runCatching {
-                ServiceLocator.audio.start { pcm ->
-                    ServiceLocator.realtimeClient.sendPcm(pcm)
-                    updateMicLevel(pcm)
+    private fun fail(message: String) {
+        stopSession()
+        reportError(message)
+    }
+
+    private fun startMicrophone() {
+        if (micStarted) return
+        check(ServiceLocator.appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED) { "Разрешите доступ к микрофону" }
+        val connection = client ?: return
+        captureOriginMs = SystemClock.elapsedRealtime()
+        startLagMonitor(connection)
+        ServiceLocator.audio.start({ pcm ->
+            connection.sendPcm(pcm)
+            updateMicLevel(pcm)
+        }, { message -> scope.launch { if (connection === client) fail(message) } })
+        micStarted = true
+    }
+
+    private fun startLagMonitor(connection: RealtimeClient) {
+        val tracker = InterpretationLag()
+        lagTracker = tracker
+        lagJob = scope.launch {
+            var lastNudge = -60_000L
+            var urgent = false
+            val recovery = LiveEdgeRecovery()
+            var lastLocalSkip = -10_000L
+            while (isActive && client === connection) {
+                val now = SystemClock.elapsedRealtime() - captureOriginMs
+                val played = heardMs
+                val localMs = (receivedBytes / (LIVE_RATE * 2 / 1000) - played.coerceAtLeast(0L)).coerceAtLeast(0L)
+                val waiting = awaitingRecognition.get()
+                val recognitionMs = if (waiting >= 0 && now - lastVoiceMs < 700) now - waiting else 0L
+                val estimate = tracker.estimate(now, played, localMs)
+                val outputWithoutCaptions = lastOutputVoiceMs >= 0 && now - lastOutputVoiceMs < 1_500 &&
+                    (tracker.lastTranslationArrivalMs < 0 || now - tracker.lastTranslationArrivalMs > 3_000)
+                val translationMs = if (outputWithoutCaptions) localMs else estimate
+                lagMs = maxOf(recognitionMs, translationMs)
+                // Background noise alone must not discard a translation. Allow two ticks for
+                // captions and their corresponding audio to arrive in either order.
+                val activeSpeech = (lastVoiceMs >= 0 && now - lastVoiceMs < 1_000) ||
+                    (tracker.lastSourceArrivalMs >= 0 && now - tracker.lastSourceArrivalMs < 1_500)
+                if (_options.value.jumpToLive && recovery.shouldRestart(now, translationMs, activeSpeech, localMs) &&
+                    now - lastLocalSkip >= 1_500L) {
+                    if (localMs >= TARGET_LAG_MS) {
+                        // The server already sent newer audio. Keep the latest second and the connection.
+                        skipBeforeBytes.set((receivedBytes - LIVE_RATE * 2L).coerceAtLeast(0L) and -2L)
+                        lastLocalSkip = now
+                        _ui.update { it.copy(resyncCount = it.resyncCount + 1) }
+                    } else {
+                        streamJob?.cancel()
+                        return@launch
+                    }
                 }
-            }.onSuccess {
-                micStarted = true
-                Log.i(TAG, "Mic started → streaming 24 kHz PCM to GPT-Live")
-            }.onFailure {
-                Log.e(TAG, "Failed to start mic: ${it.message}")
-                _ui.update { s -> s.copy(error = it.message) }
+                if (lagMs >= 7_000 && !urgent && now - lastNudge >= 30_000) {
+                    connection.updateInstructions("During fast passages keep the spoken interpretation within five seconds of the speaker. " +
+                        "Start each clause promptly and use shorter equivalent wording and minimal pauses. Preserve every fact and number.")
+                    urgent = true
+                    lastNudge = now
+                } else if (lagMs <= TARGET_LAG_MS) urgent = false
+                _ui.update { it.copy(estimatedLagSeconds = (lagMs / 1000).toInt(),
+                    measuringQueueOnly = outputWithoutCaptions && recognitionMs <= localMs) }
+                delay(200)
             }
         }
     }
 
     fun stopSession() {
         if (!_ui.value.sessionActive) return
+        sessionJob?.cancel(); sessionJob = null
+        closeStream()
+        _ui.update { it.copy(sessionActive = false, connected = false, isThinking = false, estimatedLagSeconds = null) }
+        abandonAudioFocus()
+        runCatching { ServiceLocator.routes.end() }
+        Log.i(TAG, "Session stopped")
+    }
 
+    private fun closeStream() {
+        startupTimeout?.cancel()
+        startupTimeout = null
+        lagJob?.cancel()
+        lagJob = null
+        lagTracker = null
         // Commit any open caption rows before clearing.
         flushUserTurn(sessionId = _ui.value.sessionId)
         flushAssistantTurn(sessionId = _ui.value.sessionId)
 
-        _ui.update {
-            it.copy(
-                sessionActive = false,
-                isThinking = false,
-                liveUserPartial = null,
-                assistantLive = null
-            )
-        }
         _ttsLevel.value = 0f
         _micLevel.value = 0f
         ttsSpeaking.set(false)
@@ -221,16 +293,20 @@ class GptLiveViewModel : ViewModel() {
 
         stopAudioPlayback()
         releaseAudioTrack()
-        abandonAudioFocus()
 
-        runCatching { ServiceLocator.realtimeClient.close() }
+        runCatching { client?.close() }
+        client = null
         runCatching { ServiceLocator.audio.stop() }
+        receivedBytes = 0
+        skipBeforeBytes.set(0)
+        heardMs = -1
+        lagMs = 0
+        awaitingRecognition.set(-1L)
+        lastVoiceMs = -1
+        lastOutputVoiceMs = -1
         micStarted = false
 
-        sessionJob?.cancel(); sessionJob = null
-        leaveSpeakerphoneMode()
-
-        Log.i(TAG, "Session stopped")
+        streamJob = null
     }
 
     // -----------------------------------------------------------------------
@@ -242,7 +318,20 @@ class GptLiveViewModel : ViewModel() {
         sessionId: String,
     ) {
         when (event) {
+            RealtimeEvent.Started -> {
+                startupTimeout?.cancel()
+                startMicrophone()
+                _ui.update { it.copy(connected = true) }
+            }
+
             is RealtimeEvent.UserTranscriptDelta -> {
+                lagTracker?.let {
+                    val now = SystemClock.elapsedRealtime() - captureOriginMs
+                    val end = if (event.endMs >= 0) event.endMs.coerceAtMost(now) else now
+                    val onset = awaitingRecognition.getAndSet(-1L)
+                    val start = if (event.startMs >= 0) event.startMs else if (onset >= 0) onset else end
+                    it.source(event.text, minOf(start, end), end, now)
+                }
                 // Speaker change / resume: close open assistant row (kept after barge-in).
                 if (assistantBuf.isNotEmpty()) flushAssistantTurn(sessionId)
                 if (shouldSplitSameSpeaker(lastUserEndMs, event.startMs)) {
@@ -254,6 +343,13 @@ class GptLiveViewModel : ViewModel() {
             }
 
             is RealtimeEvent.AssistantTranscriptDelta -> {
+                lagTracker?.let {
+                    // With no caption timestamps, use the current end of the received audio stream.
+                    val fallback = maxOf(1L, receivedBytes / (LIVE_RATE * 2 / 1000))
+                    val start = if (event.startMs >= 0) event.startMs else if (event.endMs >= 0) event.endMs else fallback
+                    it.translation(event.text, start, if (event.endMs >= start) event.endMs else start,
+                        SystemClock.elapsedRealtime() - captureOriginMs)
+                }
                 if (userBuf.isNotEmpty()) flushUserTurn(sessionId)
                 if (shouldSplitSameSpeaker(lastAssistantEndMs, event.startMs)) {
                     flushAssistantTurn(sessionId)
@@ -311,6 +407,9 @@ class GptLiveViewModel : ViewModel() {
                     // Startup or transport failure: session.started will never come.
                     stopSession()
                     _ui.update { it.copy(error = "[${event.code}] ${event.message}") }
+                } else if (event.clientEventId?.startsWith("instructions_") == true) {
+                    // A rejected pacing hint must not interrupt audio that is already on the phone.
+                    Log.w(TAG, "Live did not apply translation instructions")
                 } else {
                     // Command or moderation error; the session stays up. A
                     // moderation cutoff stops the server's audio, so drop ours too.
@@ -339,7 +438,29 @@ class GptLiveViewModel : ViewModel() {
 
     private fun playbackLoop() {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-        var track: AudioTrack? = null
+        val owner = client
+        val generation = ServiceLocator.routes.generation
+        try {
+            val track = openPlayback(ServiceLocator.routes, TRACK_BUFFER_MS, CATCH_UP_SPEED)
+            try {
+                audioTrack = track
+                pump(track, generation)
+            } finally {
+                runCatching { track.pause(); track.flush(); track.stop() }
+                track.release()
+                audioTrack = null
+            }
+        } catch (e: Exception) {
+            scope.launch { if (client === owner && _ui.value.sessionActive) fail(e.message ?: "Ошибка воспроизведения") }
+            Log.e(TAG, "Playback failed", e)
+        }
+    }
+
+    private fun pump(track: AudioTrack, generation: Long) {
+        val rate = track.sampleRate
+        var maxSpeed = CATCH_UP_SPEED
+        var speed = 1f
+        var converter = PlaybackPcm(rate)
         var framesWritten = 0L          // frames handed to the track since the last flush (incl. padding)
         var primed = false              // track.play() has been called for this burst
         var firstChunkAtMs = 0L         // when the current burst started (for the pre-roll timeout)
@@ -350,13 +471,14 @@ class GptLiveViewModel : ViewModel() {
         val pending = ArrayList<ByteArray>() // chunks waiting while the reserve is rebuilt after a pause
         var pendingBytes = 0
         var pendingSinceMs = 0L
+        var consumedWireMs = 0L
 
-        val prerollFrames = SAMPLE_RATE * PREROLL_MS / 1000
-        val lowWaterFrames = SAMPLE_RATE * LOW_WATER_MS / 1000
-        val maxPadFrames = SAMPLE_RATE * MAX_PAD_MS / 1000
-        val rebuildAfterFrames = SAMPLE_RATE * REBUILD_AFTER_PAD_MS / 1000
-        val fadeBytes = SAMPLE_RATE * FADE_MS / 1000 * 2
-        val silence = ByteArray(SAMPLE_RATE * PAD_MS / 1000 * 2)
+        val prerollFrames = rate * PREROLL_MS / 1000
+        val lowWaterFrames = rate * LOW_WATER_MS / 1000
+        val maxPadFrames = rate * MAX_PAD_MS / 1000
+        val rebuildAfterFrames = rate * REBUILD_AFTER_PAD_MS / 1000
+        val fadeBytes = rate * FADE_MS / 1000 * 2
+        val silence = ByteArray(rate * PAD_MS / 1000 * 2)
 
         fun buffered(t: AudioTrack): Long {
             val played = t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
@@ -364,14 +486,16 @@ class GptLiveViewModel : ViewModel() {
         }
 
         fun startTrack(t: AudioTrack) {
-            try { t.play() } catch (e: Throwable) { Log.w(TAG, "play() failed: ${e.message}"); return }
+            t.play()
+            Handler(Looper.getMainLooper()).post { if (audioTrack === t) ServiceLocator.routes.report(false, t.routedDevice, generation) }
             primed = true
-            Log.d(TAG, "playback started with ${framesWritten * 1000 / SAMPLE_RATE} ms buffered")
+            Log.d(TAG, "playback started with ${framesWritten * 1000 / rate} ms buffered")
         }
 
         fun rePrime(t: AudioTrack, reason: String) {
             try { t.pause(); t.flush() } catch (_: Throwable) {}
             framesWritten = 0
+            firstChunkAtMs = 0L
             primed = false
             padFrames = 0
             fadeInPending = true
@@ -384,18 +508,21 @@ class GptLiveViewModel : ViewModel() {
 
         /** Non-blocking write loop. Returns false if interrupted or flushed mid-way. */
         fun writeAll(t: AudioTrack, pcm: ByteArray, len: Int = pcm.size): Boolean {
+            val channels = t.channelCount
+            val interleaved = interleaveMono(pcm, len, channels)
+            val bytes = len * channels
             var offset = 0
-            while (offset < len) {
-                if (flushRequested || Thread.currentThread().isInterrupted) return false
-                val wrote = t.write(pcm, offset, len - offset, AudioTrack.WRITE_NON_BLOCKING)
+            while (offset < bytes) {
+                if (flushRequested || skipBeforeBytes.get() > 0L || Thread.currentThread().isInterrupted) return false
+                val wrote = t.write(interleaved, offset, bytes - offset, AudioTrack.WRITE_NON_BLOCKING)
                 when {
-                    wrote < 0 -> { Log.w(TAG, "AudioTrack write error: $wrote state=${t.playState}"); return false }
+                    wrote < 0 -> error("Ошибка воспроизведения ($wrote)")
                     wrote == 0 -> {
                         // Buffer full. Cannot happen before play() (pre-roll < buffer), but be safe.
                         if (!primed) startTrack(t)
                         try { Thread.sleep(5) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
                     }
-                    else -> { offset += wrote; framesWritten += wrote / 2 }
+                    else -> { offset += wrote; framesWritten += wrote / (2 * channels) }
                 }
             }
             return true
@@ -411,99 +538,121 @@ class GptLiveViewModel : ViewModel() {
         }
 
         fun flushPending(t: AudioTrack, why: String) {
-            Log.d(TAG, "resuming after ${padFrames * 1000 / SAMPLE_RATE} ms pause with ${pendingBytes / 2 * 1000 / SAMPLE_RATE} ms queued ($why)")
+            Log.d(TAG, "resuming after ${padFrames * 1000 / rate} ms pause with ${pendingBytes / 2 * 1000 / rate} ms queued ($why)")
             padFrames = 0
             for (p in pending) writeChunk(t, p)
             pending.clear(); pendingBytes = 0
         }
 
-        try {
-            while (!Thread.currentThread().isInterrupted) {
-                if (flushRequested) {
-                    flushRequested = false
-                    playbackQueue.clear()
-                    track?.let { rePrime(it, "flush") }
-                }
+        while (!Thread.currentThread().isInterrupted) {
+            val skipTo = skipBeforeBytes.getAndSet(0)
+            if (skipTo > 0) {
+                rePrime(track, "catch up")
+                converter = PlaybackPcm(rate)
+                while ((playbackQueue.peek()?.endBytes ?: Long.MAX_VALUE) <= skipTo) playbackQueue.poll()
+                consumedWireMs = maxOf(consumedWireMs, skipTo / (LIVE_RATE * 2 / 1000))
+                heardMs = consumedWireMs
+            }
+            if (flushRequested) {
+                flushRequested = false
+                playbackQueue.clear()
+                rePrime(track, "flush")
+                converter = PlaybackPcm(rate)
+            }
 
-                val pcm = try {
-                    playbackQueue.poll(20, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                    break
-                }
+            val packet = try {
+                playbackQueue.poll(20, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                break
+            }
 
-                if (pcm == null) {
-                    val t = track ?: continue
-                    val now = System.currentTimeMillis()
-                    if (!primed) {
-                        // Short reply that never reached the pre-roll threshold: play what we have.
-                        if (framesWritten > 0 && now - firstChunkAtMs >= PREROLL_TIMEOUT_MS) startTrack(t)
+            if (consumedWireMs > 0) {
+                val reservedFrames = buffered(track) + (pendingBytes.toLong() + (held?.size ?: 0)) / 2
+                heardMs = maxOf(heardMs, consumedWireMs - reservedFrames * 1000 / rate)
+            }
+            if (maxSpeed > 1f || speed > 1f) {
+                val next = minOf(maxSpeed, catchUpSpeed(lagMs, speed))
+                if (next != speed) {
+                    try {
+                        track.playbackParams = PlaybackParams().allowDefaults().setPitch(1f).setSpeed(next)
+                        speed = next
+                    } catch (e: IllegalArgumentException) {
+                        // Some output routes only support normal speed. Keep the session running.
+                        if (next == 1f) throw e
+                        maxSpeed = if (next == CATCH_UP_SPEED) 1.25f else 1f
+                        Log.w(TAG, "Playback speed $next unavailable on this output", e)
+                    }
+                }
+            }
+
+            if (packet == null) {
+                val t = track
+                val now = System.currentTimeMillis()
+                if (!primed) {
+                    // Short reply that never reached the pre-roll threshold: play what we have.
+                    if (firstChunkAtMs > 0 && now - firstChunkAtMs >= PREROLL_TIMEOUT_MS) {
+                        held?.let { writeAll(t, it); held = null }
+                        if (framesWritten > 0) startTrack(t)
+                    }
+                    continue
+                }
+                if (pending.isNotEmpty() && now - pendingSinceMs >= PREROLL_TIMEOUT_MS) {
+                    flushPending(t, "timeout")
+                }
+                if (buffered(t) <= lowWaterFrames) {
+                    if (padFrames >= maxPadFrames && pending.isNotEmpty()) {
+                        flushPending(t, "max pad")
                         continue
                     }
-                    if (pending.isNotEmpty() && now - pendingSinceMs >= PREROLL_TIMEOUT_MS) {
-                        flushPending(t, "timeout")
+                    if (padFrames >= maxPadFrames) {
+                        // Long silence: the utterance is over. Park the track cleanly (it is
+                        // already outputting zeros, so pausing here cannot click).
+                        rePrime(t, "idle")
+                        continue
                     }
-                    if (buffered(t) <= lowWaterFrames) {
-                        if (padFrames >= maxPadFrames && pending.isNotEmpty()) {
-                            flushPending(t, "max pad")
-                            continue
-                        }
-                        if (padFrames >= maxPadFrames) {
-                            // Long silence: the utterance is over. Park the track cleanly (it is
-                            // already outputting zeros, so pausing here cannot click).
-                            rePrime(t, "idle")
-                            continue
-                        }
-                        // The next chunk is late. Pad with a slice of silence rather than let the
-                        // hardware run dry: fade the held tail out first so there is no step.
-                        held?.let { fadeOut(it, it.size); writeAll(t, it); held = null }
-                        writeAll(t, silence)
-                        padFrames += silence.size / 2
-                        fadeInPending = true
-                        _ttsLevel.value = 0f
-                    }
-                    continue
+                    // The next chunk is late. Pad with a slice of silence rather than let the
+                    // hardware run dry: fade the held tail out first so there is no step.
+                    held?.let { fadeOut(it, it.size); writeAll(t, it); held = null }
+                    writeAll(t, silence)
+                    padFrames += silence.size / 2
+                    fadeInPending = true
+                    _ttsLevel.value = 0f
                 }
-                if (pcm.isEmpty()) continue
-
-                val t = track ?: createAudioTrack().also {
-                    track = it
-                    audioTrack = it
-                }
-                if (framesWritten == 0L) firstChunkAtMs = System.currentTimeMillis()
-                _ttsLevel.value = rms16leTo01(pcm)
-
-                if (primed && padFrames >= rebuildAfterFrames && pending.isEmpty()) {
-                    // A real pause just ended. Hold chunks back until a full pre-roll is queued so
-                    // the reserve is rebuilt; the track keeps padding silence meanwhile.
-                    pendingSinceMs = System.currentTimeMillis()
-                }
-                if (pending.isNotEmpty() || (primed && padFrames >= rebuildAfterFrames)) {
-                    pending.add(pcm); pendingBytes += pcm.size
-                    if (pendingBytes / 2 >= prerollFrames) flushPending(t, "pre-roll")
-                    continue
-                }
-
-                if (padFrames > 0) Log.d(TAG, "stretched by ${padFrames * 1000 / SAMPLE_RATE} ms")
-                padFrames = 0
-                writeChunk(t, pcm)
-
-                if (!primed && framesWritten >= prerollFrames) startTrack(t)
-
-                val underruns = t.underrunCount
-                if (underruns != lastUnderruns) {
-                    Log.w(TAG, "AudioTrack underrun count=$underruns (+${underruns - lastUnderruns})")
-                    lastUnderruns = underruns
-                }
+                continue
             }
-        } catch (e: Throwable) {
-            Log.e(TAG, "playback loop died: ${e.message}", e)
-        } finally {
-            track?.let { t ->
-                try { t.pause(); t.flush(); t.stop() } catch (_: Throwable) {}
-                try { t.release() } catch (_: Throwable) {}
+            consumedWireMs = packet.endBytes / (LIVE_RATE * 2 / 1000)
+            val skipBytes = (skipTo - (packet.endBytes - packet.pcm.size)).coerceIn(0L, packet.pcm.size.toLong()).toInt()
+            val bytes = if (skipBytes > 0) packet.pcm.copyOfRange(skipBytes, packet.pcm.size) else packet.pcm
+            val pcm = converter.convert(bytes)
+            if (pcm.isEmpty()) continue
+
+            val t = track
+            if (firstChunkAtMs == 0L) firstChunkAtMs = System.currentTimeMillis()
+            _ttsLevel.value = rms16leTo01(pcm)
+            if (_ttsLevel.value > 0.025f) lastOutputVoiceMs = SystemClock.elapsedRealtime() - captureOriginMs
+
+            if (primed && padFrames >= rebuildAfterFrames && pending.isEmpty()) {
+                // A real pause just ended. Hold chunks back until a full pre-roll is queued so
+                // the reserve is rebuilt; the track keeps padding silence meanwhile.
+                pendingSinceMs = System.currentTimeMillis()
             }
-            audioTrack = null
-            Log.i(TAG, "playback thread exited")
+            if (pending.isNotEmpty() || (primed && padFrames >= rebuildAfterFrames)) {
+                pending.add(pcm); pendingBytes += pcm.size
+                if (pendingBytes / 2 >= prerollFrames) flushPending(t, "pre-roll")
+                continue
+            }
+
+            if (padFrames > 0) Log.d(TAG, "stretched by ${padFrames * 1000 / rate} ms")
+            padFrames = 0
+            writeChunk(t, pcm)
+
+            if (!primed && framesWritten >= prerollFrames) startTrack(t)
+
+            val underruns = t.underrunCount
+            if (underruns != lastUnderruns) {
+                Log.w(TAG, "AudioTrack underrun count=$underruns (+${underruns - lastUnderruns})")
+                lastUnderruns = underruns
+            }
         }
     }
 
@@ -534,39 +683,6 @@ class GptLiveViewModel : ViewModel() {
         }
     }
 
-    private fun createAudioTrack(): AudioTrack {
-        requestAudioFocus()
-
-        val channelMask = AudioFormat.CHANNEL_OUT_MONO
-        val encoding = AudioFormat.ENCODING_PCM_16BIT
-        val minBuf = AudioTrack.getMinBufferSize(SAMPLE_RATE, channelMask, encoding)
-        // Capacity only; latency is governed by PREROLL_MS, not by this size.
-        val bufSize = max(minBuf, SAMPLE_RATE * 2 * TRACK_BUFFER_MS / 1000)
-
-        return AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(encoding)
-                    .setSampleRate(SAMPLE_RATE)
-                    .setChannelMask(channelMask)
-                    .build()
-            )
-            .setBufferSizeInBytes(bufSize)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-            .also { track ->
-                try { track.setVolume(1f) } catch (_: Throwable) {}
-                // Not started here: the pump calls play() once PREROLL_MS is buffered.
-                Log.i(TAG, "AudioTrack created buf=${track.bufferSizeInFrames} frames (min=${minBuf / 2}) preroll=${PREROLL_MS}ms")
-            }
-    }
-
     private fun ensurePlaybackPump() {
         if (playbackThread?.isAlive == true) return
         flushRequested = false
@@ -577,12 +693,14 @@ class GptLiveViewModel : ViewModel() {
     }
 
     private fun enqueueAudio(pcm: ByteArray) {
+        receivedBytes += pcm.size
+        val packet = AudioPacket(pcm, receivedBytes)
         ensurePlaybackPump()
-        if (!playbackQueue.offer(pcm)) {
+        if (!playbackQueue.offer(packet)) {
             // Queue holds many seconds of audio; only reachable if the sink is stuck.
             Log.w(TAG, "playback queue full (${playbackQueue.size}) — dropping oldest chunk")
             playbackQueue.poll()
-            playbackQueue.offer(pcm)
+            playbackQueue.offer(packet)
         }
     }
 
@@ -629,6 +747,12 @@ class GptLiveViewModel : ViewModel() {
         var sumSq = 0.0
         for (s in pcm) { val v = s.toDouble(); sumSq += v * v }
         val rms = sqrt(sumSq / pcm.size) / 32768.0
+        if (rms >= 0.012) {
+            val now = SystemClock.elapsedRealtime() - captureOriginMs
+            if (lastVoiceMs < 0 || now - lastVoiceMs > 700) awaitingRecognition.set(now)
+            else awaitingRecognition.compareAndSet(-1L, now)
+            lastVoiceMs = now
+        }
         val scaled = (rms * 6.0).coerceIn(0.0, 1.0).toFloat()
         _micLevel.value = max(scaled, _micLevel.value * 0.82f)
     }
@@ -638,13 +762,15 @@ class GptLiveViewModel : ViewModel() {
     // -----------------------------------------------------------------------
 
     fun setSystemMessage(message: String) {
+        ServiceLocator.localPrefs.setSystemMessage(message)
         _systemMessage.value = message
         if (_ui.value.sessionActive) {
-            ServiceLocator.realtimeClient.updateInstructions(message)
+            client?.updateInstructions(message)
         }
     }
 
     fun setVoice(voiceId: String) {
+        ServiceLocator.localPrefs.setVoice(voiceId)
         _voice.value = voiceId
     }
 
@@ -665,7 +791,7 @@ class GptLiveViewModel : ViewModel() {
     /** Backend model and tools can change mid-session via `session.update`; the voice model cannot. */
     private fun pushDelegationUpdate() {
         if (!_ui.value.sessionActive) return
-        ServiceLocator.realtimeClient.updateDelegation(_delegationModel.value, activeTools())
+        client?.updateDelegation(_delegationModel.value, activeTools())
     }
 
     fun setStoreEnabled(enabled: Boolean) {
@@ -684,8 +810,9 @@ class GptLiveViewModel : ViewModel() {
      * back to the model as text so it can explain rather than stall.
      */
     private fun runTool(call: RealtimeEvent.FunctionCall, sessionId: String) {
+        val connection = client ?: return
         val tool = activeTools().firstOrNull { it.name == call.name }
-        viewModelScope.launch(Dispatchers.Default) {
+        scope.launch(Dispatchers.Default) {
             val output = try {
                 if (tool == null) {
                     """{"error":"unknown tool '${call.name}'"}"""
@@ -698,11 +825,11 @@ class GptLiveViewModel : ViewModel() {
                 """{"error":${JSONObject.quote(t.message ?: "tool failed")}}"""
             }
             Log.i(TAG, "tool ${call.name}(${call.arguments}) -> $output")
-            ServiceLocator.realtimeClient.sendFunctionResult(call.callId, output)
+            connection.sendFunctionResult(call.callId, output)
 
             val label = "${call.name} → $output"
             withContext(Dispatchers.Main) {
-                _ui.update { st -> st.copy(messages = st.messages + ("tool" to label)) }
+                if (client === connection) _ui.update { st -> st.copy(messages = st.messages + ("tool" to label)) }
             }
             if (sessionId.isNotBlank()) ServiceLocator.repo.addToolText(sessionId, label)
         }
@@ -733,7 +860,7 @@ class GptLiveViewModel : ViewModel() {
             return
         }
         if (!sessionId.isNullOrBlank()) {
-            viewModelScope.launch { ServiceLocator.repo.addUserText(sessionId, text) }
+            scope.launch { ServiceLocator.repo.addUserText(sessionId, text) }
         }
         _ui.update { st ->
             st.copy(
@@ -752,7 +879,7 @@ class GptLiveViewModel : ViewModel() {
             return
         }
         if (!sessionId.isNullOrBlank()) {
-            viewModelScope.launch { ServiceLocator.repo.addAssistantText(sessionId, text) }
+            scope.launch { ServiceLocator.repo.addAssistantText(sessionId, text) }
         }
         _ui.update { st ->
             st.copy(
@@ -766,87 +893,21 @@ class GptLiveViewModel : ViewModel() {
     fun toggleVisualizer() { _showVisualizer.value = !_showVisualizer.value }
 
     // -----------------------------------------------------------------------
-    // Audio routing: always speakerphone. This is a hands-free voice chat app,
-    // so the in-call path (MODE_IN_COMMUNICATION + built-in speaker) is fixed
-    // and the platform's speakerphone echo cancellation is used on the uplink.
-    // -----------------------------------------------------------------------
-
-    private fun enterSpeakerphoneMode() {
-        try {
-            am.mode = AudioManager.MODE_IN_COMMUNICATION
-            if (Build.VERSION.SDK_INT >= 31) {
-                val speaker = am.availableCommunicationDevices
-                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                if (speaker != null) {
-                    if (!am.setCommunicationDevice(speaker)) Log.w(TAG, "setCommunicationDevice(speaker) refused")
-                } else {
-                    Log.w(TAG, "No built-in speaker among communication devices")
-                }
-            } else {
-                @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = true
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "enterSpeakerphoneMode failed: ${t.message}")
-        }
-    }
-
-    private fun leaveSpeakerphoneMode() {
-        try {
-            if (Build.VERSION.SDK_INT >= 31) {
-                am.clearCommunicationDevice()
-            } else {
-                @Suppress("DEPRECATION")
-                am.isSpeakerphoneOn = false
-            }
-            am.mode = AudioManager.MODE_NORMAL
-        } catch (t: Throwable) {
-            Log.w(TAG, "leaveSpeakerphoneMode failed: ${t.message}")
-        }
-    }
-
     private fun requestAudioFocus() {
-        if (focusGranted) return
-        focusGranted = try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                val r = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                    .setOnAudioFocusChangeListener {}
-                    .setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build()
-                    )
-                    .build()
-                focusRequest = r
-                am.requestAudioFocus(r) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-            } else {
-                @Suppress("DEPRECATION")
-                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK) ==
-                    AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-            }
-        } catch (_: Throwable) { false }
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(playbackAttributes(ServiceLocator.routes))
+            .setOnAudioFocusChangeListener { change ->
+                if (change == AudioManager.AUDIOFOCUS_LOSS && _ui.value.sessionActive)
+                    fail("Другое приложение получило управление звуком")
+            }.build()
+        check(am.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            "Android не предоставил доступ к звуку"
+        }
+        focusRequest = request
     }
 
     private fun abandonAudioFocus() {
-        if (!focusGranted) return
-        try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                focusRequest?.let { am.abandonAudioFocusRequest(it) }
-            } else {
-                @Suppress("DEPRECATION") am.abandonAudioFocus(null)
-            }
-        } catch (_: Throwable) {}
-        focusGranted = false
+        focusRequest?.let { am.abandonAudioFocusRequest(it) }
         focusRequest = null
-    }
-
-    // -----------------------------------------------------------------------
-    // Cleanup
-    // -----------------------------------------------------------------------
-
-    override fun onCleared() {
-        super.onCleared()
-        stopSession()
     }
 }

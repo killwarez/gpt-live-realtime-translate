@@ -1,88 +1,70 @@
 package com.m15.gptlive.audio
 
 import android.Manifest
-import android.content.Context
-import android.media.AudioFormat
+import android.media.AudioRouting
+import android.os.Handler
+import android.os.Looper
 import android.media.AudioRecord
-import android.media.MediaRecorder
+import android.media.MicrophoneDirection
+import android.os.Build
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Process
 import android.util.Log
 import androidx.annotation.RequiresPermission
-import kotlin.math.max
 
 interface AudioCapture {
-    fun start(onPcm: (ShortArray) -> Unit)
+    fun start(onPcm: (ShortArray) -> Unit, onFailure: (String) -> Unit)
     fun stop()
 }
 
-/**
- * Captures microphone audio as 24 kHz PCM-16 mono frames (~20 ms each).
- *
- * The app always plays through the loudspeaker, so the mic uses the
- * VOICE_COMMUNICATION source with acoustic echo cancellation and noise
- * suppression enabled. Without AEC the model hears its own voice and may
- * transcribe or interrupt itself. The trade-off is that very quiet barge-ins
- * during playback can be attenuated by the canceller.
- *
- * The reader runs on a dedicated URGENT_AUDIO thread with a ~200 ms record
- * buffer, so a busy CPU cannot cause input overruns (dropped mic audio).
- *
- * 24 kHz is required by GPT-Live. If a device does not support
- * AudioRecord at 24000 Hz, initialisation fails and an error is logged.
- */
-class DefaultAudioCapture(
-    @Suppress("unused") private val context: Context,
-    private val sampleRate: Int = 24_000,
-) : AudioCapture {
+/** Negotiates a device PCM format and delivers mono 24 kHz audio to the Live client. */
+class DefaultAudioCapture(private val routes: AudioRoutes) : AudioCapture {
+    private companion object { const val TAG = "AudioCapture" }
 
-    private companion object {
-        const val TAG = "AudioCapture"
-        const val FRAME_MS = 20
-        const val RECORD_BUFFER_MS = 200
-    }
+    @Volatile private var record: AudioRecord? = null
+    internal val routedDevice get() = record?.routedDevice
+    internal val silencedBySystem get() = if (Build.VERSION.SDK_INT >= 29)
+        record?.activeRecordingConfiguration?.isClientSilenced else null
 
-    private var record: AudioRecord? = null
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
     private var thread: Thread? = null
     @Volatile private var running = false
 
-    private val channelConfig = AudioFormat.CHANNEL_IN_MONO
-    private val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
-    override fun start(onPcm: (ShortArray) -> Unit) {
+    override fun start(onPcm: (ShortArray) -> Unit, onFailure: (String) -> Unit) {
         stop()
-
-        val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-        val bufSize = max(minBuf * 2, sampleRate * 2 * RECORD_BUFFER_MS / 1000)
-
-        val rec = AudioRecord.Builder()
-            .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(audioFormat)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(channelConfig)
-                    .build()
-            )
-            .setBufferSizeInBytes(bufSize)
-            .build()
-
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            Log.e(TAG, "AudioRecord init failed at $sampleRate Hz — device may not support this rate")
-            rec.release()
-            return
-        }
+        val rec = openRecorder(routes)
         record = rec
+        val owner = routes.generation
+        val direction = routes.state.value.direction
+        val rejectedDirection = if (Build.VERSION.SDK_INT >= 29 &&
+            routes.inputDevice?.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_MIC && direction != MicDirection.AUTO) {
+            val request = if (direction == MicDirection.FRONT) MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER
+                else MicrophoneDirection.MIC_DIRECTION_AWAY_FROM_USER
+            !runCatching { rec.setPreferredMicrophoneDirection(request) }.getOrDefault(false)
+        } else false
+        fun report() {
+            if (record !== rec) return
+            val names = if (Build.VERSION.SDK_INT >= 28)
+                runCatching { rec.activeMicrophones.map { it.description }.distinct().joinToString(", ") }.getOrNull()
+            else null
+            val detail = listOfNotNull(names?.takeIf { it.isNotBlank() },
+                "Направление не поддержано".takeIf { rejectedDirection }).joinToString(" · ").ifEmpty { null }
+            routes.report(true, rec.routedDevice, owner, detail)
+        }
+        rec.addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener { report() }, Handler(Looper.getMainLooper()))
         attachEffects(rec.audioSessionId)
-        Log.i(TAG, "Audio session=${rec.audioSessionId} buf=${bufSize}B (min=$minBuf) aec=${aec?.enabled} ns=${ns?.enabled}")
-
-        rec.startRecording()
+        report()
         running = true
-        thread = Thread({ captureLoop(rec, onPcm) }, "gptlive-capture").apply {
+        thread = Thread({
+            try {
+                captureLoop(rec, onPcm)
+            } catch (e: Exception) {
+                if (running && record === rec) onFailure(e.message ?: "Микрофон отключён")
+            }
+        }, "gptlive-capture").apply {
             isDaemon = true
             start()
         }
@@ -106,16 +88,19 @@ class DefaultAudioCapture(
 
     private fun captureLoop(rec: AudioRecord, onPcm: (ShortArray) -> Unit) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-        val frameSamples = sampleRate * FRAME_MS / 1000 // 480 samples @ 24 kHz
-        val frame = ShortArray(frameSamples)
-        while (running) {
+        val channels = rec.channelCount
+        val resampler = PcmResampler(rec.sampleRate, LIVE_RATE)
+        val frame = ShortArray(maxOf(1, rec.sampleRate / 50) * channels)
+        while (running && record === rec) {
             val n = rec.read(frame, 0, frame.size) // blocking
             when {
-                n == frame.size -> onPcm(frame)
-                n > 0 -> onPcm(frame.copyOf(n))
+                n > 0 -> {
+                    val output = resampler.convert(downmix(frame, n, channels))
+                    if (output.isNotEmpty()) onPcm(output)
+                }
                 n < 0 -> {
                     Log.w(TAG, "AudioRecord read error: $n")
-                    if (n == AudioRecord.ERROR_INVALID_OPERATION || n == AudioRecord.ERROR_DEAD_OBJECT) break
+                    if (running) error("Ошибка чтения микрофона ($n)") else break
                 }
             }
         }

@@ -36,10 +36,8 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
 
     val rows = listOf(
-        Triple("model", "Model", "gpt-live-1"),
-        Triple("instructions", "Instructions", instructionsPreview.ifBlank { "System instructions" }),
+        Triple("instructions", "Instructions", instructionsPreview.ifBlank { "Дополнительные пожелания к переводу" }),
         Triple("voice", "Voice", voiceLabel),
-        Triple("format", "Format", "audio/pcm · 24 kHz"),
         Triple("delegation", "Delegation", delegationSummary),
         Triple(
             "store", "Store",
